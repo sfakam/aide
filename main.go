@@ -72,6 +72,16 @@ func main() {
 	for i := range cfg.Workers {
 		w := &cfg.Workers[i]
 		mgr := pty.NewManager(cfg.ClaudePath, config.WorkerSessionDir(w, cfg.WorkDir), w.SessionTimeoutMinutes)
+		workerID := w.ID
+		mgr.OnUsage = func(_ string, u pty.Usage) {
+			err := db.RecordUsage(store.UsageEvent{At: time.Now(), Source: "worker", Name: workerID,
+				Model: u.Model, CostUSD: u.CostUSD, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
+				CacheReadTokens: u.CacheReadTokens, CacheWriteTokens: u.CacheWriteTokens,
+				DurationMs: u.DurationMs, IsError: u.IsError})
+			if err != nil {
+				slog.Error("failed to record usage", "worker", workerID, "err", err)
+			}
+		}
 		mgr.StartReaper(ctx)
 		managers[w.ID] = mgr
 	}
@@ -103,6 +113,11 @@ func main() {
 		os.Exit(1)
 	}
 	sched := newScheduler(ctx, fanout, chs, hb)
+	sched.onRun = func(r store.TaskRun) {
+		if err := db.RecordTaskRun(r); err != nil {
+			slog.Error("failed to record task run", "task", r.TaskID, "err", err)
+		}
+	}
 	for _, t := range taskCfg.EnabledTasks() {
 		if err := sched.add(t); err != nil {
 			slog.Error("failed to schedule task", "task", t.ID, "schedule", t.Schedule, "err", err)
@@ -113,8 +128,10 @@ func main() {
 	sched.start()
 	defer sched.stop()
 
+	dash := &dashboard{cfg: cfg, db: db, sched: sched, managers: managers, tasksPath: cfg.TasksPath, started: time.Now()}
+
 	// Hot-reload watcher: polls config and tasks files every 10s
-	go watchFiles(ctx, *configPath, cfg.TasksPath, sched, 10*time.Second, rt, agentSrv)
+	go watchFiles(ctx, *configPath, cfg.TasksPath, sched, 10*time.Second, rt, agentSrv, dash)
 
 	// Inbound message bus
 	inbound := make(chan channels.InboundMessage, 64)
@@ -133,21 +150,20 @@ func main() {
 
 	// Start API if configured
 	if *apiAddr != "" {
-		// Use first worker's manager for session listing; extend later for multi-worker
-		var firstMgr *pty.Manager
-		for _, m := range managers {
-			firstMgr = m
-			break
+		sessions := func() []string {
+			keys := []string{}
+			for _, m := range managers {
+				keys = append(keys, m.ActiveSessions()...)
+			}
+			return keys
 		}
-		if firstMgr != nil {
-			apiSrv := api.New(*apiAddr, firstMgr)
-			go func() {
-				if err := apiSrv.Start(ctx); err != nil && ctx.Err() == nil {
-					slog.Warn("API server stopped", "err", err)
-				}
-			}()
-			slog.Info("API listening", "addr", *apiAddr)
-		}
+		apiSrv := api.New(*apiAddr, sessions, dash.data)
+		go func() {
+			if err := apiSrv.Start(ctx); err != nil && ctx.Err() == nil {
+				slog.Warn("API server stopped", "err", err)
+			}
+		}()
+		slog.Info("API listening", "addr", *apiAddr, "dashboard", "/")
 	}
 
 	slog.Info("aide started", "version", version)

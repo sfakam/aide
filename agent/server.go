@@ -284,6 +284,8 @@ func (s *Server) handleInfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.recordUsage(a.ID, now, result)
+
 	models := make(map[string]modelUsage, len(result.Usage.Models))
 	for name, m := range result.Usage.Models {
 		models[name] = modelUsage{

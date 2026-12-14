@@ -15,6 +15,7 @@ import (
 	"github.com/robfig/cron/v3"
 	"github.com/sfathall/aide/agent"
 	"github.com/sfathall/aide/channels"
+	"github.com/sfathall/aide/store"
 	"github.com/sfathall/aide/tasks"
 )
 
@@ -30,6 +31,18 @@ type supervisedAgent struct {
 	done   chan struct{}
 }
 
+// procState is what a supervised agent's process is doing, for the dashboard.
+type procState struct {
+	since    *time.Time // nil while stopped or backing off
+	restarts int
+}
+
+type taskState struct {
+	next     *time.Time
+	since    *time.Time
+	restarts int
+}
+
 type scheduler struct {
 	mu         sync.Mutex
 	c          *cron.Cron
@@ -39,6 +52,37 @@ type scheduler struct {
 	log        *slog.Logger
 	ctx        context.Context // root context for supervised agent processes
 	supervised map[string]*supervisedAgent
+	entries    map[string]cron.EntryID // cron task id -> entry, guarded by mu
+
+	onRun func(store.TaskRun) // may be nil
+
+	procMu sync.Mutex // separate from mu: reload waits for processes while holding mu
+	procs  map[string]procState
+}
+
+// snapshot returns the live state of every scheduled and supervised task.
+func (s *scheduler) snapshot() map[string]taskState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]taskState{}
+	for id, entry := range s.entries {
+		if next := s.c.Entry(entry).Next; !next.IsZero() {
+			out[id] = taskState{next: &next}
+		}
+	}
+	s.procMu.Lock()
+	defer s.procMu.Unlock()
+	for id := range s.supervised {
+		p := s.procs[id]
+		out[id] = taskState{since: p.since, restarts: p.restarts}
+	}
+	return out
+}
+
+func (s *scheduler) setProc(id string, since *time.Time, restarts int) {
+	s.procMu.Lock()
+	s.procs[id] = procState{since, restarts}
+	s.procMu.Unlock()
 }
 
 func newScheduler(ctx context.Context, manager taskSender, chs map[string]channels.Channel, hb *agent.HeartbeatTracker) *scheduler {
@@ -50,6 +94,8 @@ func newScheduler(ctx context.Context, manager taskSender, chs map[string]channe
 		log:        slog.With("component", "scheduler"),
 		ctx:        ctx,
 		supervised: make(map[string]*supervisedAgent),
+		entries:    make(map[string]cron.EntryID),
+		procs:      make(map[string]procState),
 	}
 }
 
@@ -60,7 +106,10 @@ func (s *scheduler) add(t tasks.Task) error {
 		s.startSupervisedLocked(t)
 		return nil
 	}
-	_, err := s.c.AddFunc(t.Schedule, func() { s.run(t) })
+	entry, err := s.c.AddFunc(t.Schedule, func() { s.run(t) })
+	if err == nil {
+		s.entries[t.ID] = entry
+	}
 	return err
 }
 
@@ -97,6 +146,7 @@ func (s *scheduler) reload(enabled []tasks.Task) {
 
 	s.c.Stop()
 	s.c = cron.New()
+	clear(s.entries)
 	newSupervised := make(map[string]tasks.Task)
 	cronCount := 0
 	for _, t := range enabled {
@@ -105,10 +155,11 @@ func (s *scheduler) reload(enabled []tasks.Task) {
 			newSupervised[t.ID] = t
 			continue
 		}
-		if _, err := s.c.AddFunc(t.Schedule, func() { s.run(t) }); err != nil {
+		if entry, err := s.c.AddFunc(t.Schedule, func() { s.run(t) }); err != nil {
 			s.log.Error("failed to re-schedule task after reload", "task", t.ID, "err", err)
 		} else {
 			s.log.Info("task re-scheduled", "task", t.ID, "name", t.Name, "schedule", t.Schedule)
+			s.entries[t.ID] = entry
 			cronCount++
 		}
 	}
@@ -150,20 +201,33 @@ func (s *scheduler) run(t tasks.Task) {
 	s.log.Info("task starting", "task", t.ID, "name", t.Name, "type", t.Type, "timeout", timeout)
 	s.sendCardToOutputs(ctx, t, taskStartCard(t), "⏳ Running task: "+t.Name+"…")
 
+	start := time.Now()
+	var err error
 	switch {
 	case t.Type == "agent":
-		s.runAgentScheduledTask(ctx, t, timeout)
+		err = s.runAgentScheduledTask(ctx, t, timeout)
 	case t.Type == "script":
-		s.runScriptTask(ctx, t, timeout)
+		err = s.runScriptTask(ctx, t, timeout)
 	default: // "ai"
-		s.runAITask(ctx, t, timeout)
+		err = s.runAITask(ctx, t, timeout)
 	}
+	if s.onRun == nil {
+		return
+	}
+	r := store.TaskRun{TaskID: t.ID, StartedAt: start, DurationMs: time.Since(start).Milliseconds(), Status: "ok"}
+	if err != nil {
+		r.Status, r.Error = "error", err.Error()
+		if ctx.Err() == context.DeadlineExceeded {
+			r.Status = "timeout"
+		}
+	}
+	s.onRun(r)
 }
 
-func (s *scheduler) runAITask(ctx context.Context, t tasks.Task, timeout time.Duration) {
+func (s *scheduler) runAITask(ctx context.Context, t tasks.Task, timeout time.Duration) error {
 	if t.PreScript != nil {
 		if err := s.runScript(ctx, t, t.PreScript, "pre-script"); err != nil {
-			return
+			return err
 		}
 	}
 
@@ -181,20 +245,21 @@ func (s *scheduler) runAITask(ctx context.Context, t tasks.Task, timeout time.Du
 			s.log.Error("task failed", "task", t.ID, "elapsed", elapsed, "err", err)
 			s.sendCardToOutputs(notifyCtx, t, taskErrorCard(t, "❌", err.Error()), "❌ Task "+t.Name+" failed: "+err.Error())
 		}
-		return
+		return err
 	}
 	s.log.Info("task complete", "task", t.ID, "elapsed", elapsed, "resp_len", len(resp))
 	s.sendToOutputs(ctx, t, resp) // AI response stays as markdown
 
 	if t.PostScript != nil {
-		s.runScript(ctx, t, t.PostScript, "post-script") //nolint:errcheck
+		return s.runScript(ctx, t, t.PostScript, "post-script")
 	}
+	return nil
 }
 
-func (s *scheduler) runScriptTask(ctx context.Context, t tasks.Task, timeout time.Duration) {
+func (s *scheduler) runScriptTask(ctx context.Context, t tasks.Task, timeout time.Duration) error {
 	if t.PreScript != nil {
 		if err := s.runScript(ctx, t, t.PreScript, "pre-script"); err != nil {
-			return
+			return err
 		}
 	}
 
@@ -216,7 +281,7 @@ func (s *scheduler) runScriptTask(ctx context.Context, t tasks.Task, timeout tim
 			s.log.Error("task command failed", "task", t.ID, "name", sc.Name, "elapsed", elapsed, "err", err, "output", string(out))
 			s.sendCardToOutputs(notifyCtx, t, taskErrorCard(t, "❌", "\""+sc.Name+"\" failed: "+err.Error()), "❌ \""+sc.Name+"\" failed: "+err.Error())
 		}
-		return
+		return err
 	}
 	s.log.Info("task command complete", "task", t.ID, "elapsed", elapsed)
 
@@ -224,8 +289,9 @@ func (s *scheduler) runScriptTask(ctx context.Context, t tasks.Task, timeout tim
 	s.sendCardToOutputs(ctx, t, scriptResultCard(t, sc.Name, output, elapsed), "✅ "+t.Name+" completed.")
 
 	if t.PostScript != nil {
-		s.runScript(ctx, t, t.PostScript, "post-script") //nolint:errcheck
+		return s.runScript(ctx, t, t.PostScript, "post-script")
 	}
+	return nil
 }
 
 // runAgentScheduledTask runs an "agent_mode: scheduled" task to completion.
@@ -233,7 +299,7 @@ func (s *scheduler) runScriptTask(ctx context.Context, t tasks.Task, timeout tim
 // with the agent's task id as they're produced, rather than being captured
 // and posted as a single block afterward. Outputs (if configured) still get
 // a completion/error notification, same as type: script.
-func (s *scheduler) runAgentScheduledTask(ctx context.Context, t tasks.Task, timeout time.Duration) {
+func (s *scheduler) runAgentScheduledTask(ctx context.Context, t tasks.Task, timeout time.Duration) error {
 	sc := t.Cmd
 	log := s.log.With("agent", t.ID)
 	log.Info("running scheduled agent", "name", sc.Name)
@@ -252,12 +318,13 @@ func (s *scheduler) runAgentScheduledTask(ctx context.Context, t tasks.Task, tim
 			log.Error("scheduled agent failed", "elapsed", elapsed, "err", err)
 			s.sendCardToOutputs(notifyCtx, t, taskErrorCard(t, "❌", "\""+sc.Name+"\" failed: "+err.Error()), "❌ \""+sc.Name+"\" failed: "+err.Error())
 		}
-		return
+		return err
 	}
 	log.Info("scheduled agent complete", "elapsed", elapsed)
 	if len(t.Outputs) > 0 {
 		s.sendToOutputs(ctx, t, "✅ "+t.Name+" completed in "+elapsed.String()+".")
 	}
+	return nil
 }
 
 // runAgentProcess runs t.Cmd once, streaming its output into log line by
@@ -379,6 +446,7 @@ func (s *scheduler) runSupervised(ctx context.Context, t tasks.Task, done chan<-
 	backoff := time.Duration(t.RestartBackoffSecs) * time.Second
 	maxBackoff := time.Duration(t.MaxRestartBackoffSecs) * time.Second
 
+	restarts := 0
 	for ctx.Err() == nil {
 		if s.hb != nil && t.AgentID != "" {
 			s.hb.Forget(t.AgentID) // a stale heartbeat from a prior run must not mask this run never sending one
@@ -392,8 +460,11 @@ func (s *scheduler) runSupervised(ctx context.Context, t tasks.Task, done chan<-
 		}
 
 		start := time.Now()
+		s.setProc(t.ID, &start, restarts)
 		err := s.runAgentProcess(procCtx, t, log)
 		elapsed := time.Since(start)
+		s.setProc(t.ID, nil, restarts)
+		restarts++
 		procCancel()
 		if watchdogDone != nil {
 			<-watchdogDone

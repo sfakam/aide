@@ -36,6 +36,7 @@ type Session struct {
 	claudePath string
 	workDir    string
 	log        *slog.Logger
+	onUsage    func(Usage) // may be nil
 
 	mu      sync.Mutex // serialises Send calls
 	started bool       // true after the first successful Send
@@ -142,7 +143,7 @@ func (s *Session) runClaude(ctx context.Context, prompt string, cont bool, statu
 	if err := cmd.Start(); err != nil {
 		return "", err
 	}
-	result, parseErr := parseStream(stdout, statusFn)
+	result, parseErr := parseStream(stdout, statusFn, s.onUsage)
 	waitErr := cmd.Wait()
 	if waitErr != nil {
 		return "", waitErr

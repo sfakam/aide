@@ -12,6 +12,10 @@ import (
 // Manager maintains a pool of Sessions keyed by session key.
 // It creates sessions on demand and reaps idle ones.
 type Manager struct {
+	// OnUsage, if set before the first Send, is told the cost of each
+	// claude invocation.
+	OnUsage func(key string, u Usage)
+
 	claudePath     string
 	baseWorkDir    string
 	timeoutMinutes int
@@ -88,6 +92,9 @@ func (m *Manager) getOrCreate(ctx context.Context, key string) (*Session, error)
 	// Create new session
 	workDir := filepath.Join(m.baseWorkDir, sanitiseKey(key))
 	sess = newSession(key, m.claudePath, workDir)
+	if m.OnUsage != nil {
+		sess.onUsage = func(u Usage) { m.OnUsage(key, u) }
+	}
 	m.sessions[key] = sess
 	m.mu.Unlock()
 
