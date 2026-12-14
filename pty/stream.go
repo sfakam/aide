@@ -17,6 +17,44 @@ type streamEvent struct {
 	Message struct {
 		Content []contentBlock `json:"content"`
 	} `json:"message"`
+
+	// Set on the final "result" event.
+	TotalCostUSD float64 `json:"total_cost_usd"`
+	DurationMs   int64   `json:"duration_ms"`
+	ModelUsage   map[string]struct {
+		InputTokens              int     `json:"inputTokens"`
+		OutputTokens             int     `json:"outputTokens"`
+		CacheReadInputTokens     int     `json:"cacheReadInputTokens"`
+		CacheCreationInputTokens int     `json:"cacheCreationInputTokens"`
+		CostUSD                  float64 `json:"costUSD"`
+	} `json:"modelUsage"`
+}
+
+// Usage is the cost and tokens of one claude invocation by a worker session.
+type Usage struct {
+	Model            string
+	CostUSD          float64
+	InputTokens      int
+	OutputTokens     int
+	CacheReadTokens  int
+	CacheWriteTokens int
+	DurationMs       int64
+	IsError          bool
+}
+
+func (ev streamEvent) usage() Usage {
+	u := Usage{CostUSD: ev.TotalCostUSD, DurationMs: ev.DurationMs, IsError: ev.IsError}
+	top := -1.0
+	for name, m := range ev.ModelUsage {
+		u.InputTokens += m.InputTokens
+		u.OutputTokens += m.OutputTokens
+		u.CacheReadTokens += m.CacheReadInputTokens
+		u.CacheWriteTokens += m.CacheCreationInputTokens
+		if m.CostUSD > top {
+			top, u.Model = m.CostUSD, name
+		}
+	}
+	return u
 }
 
 type contentBlock struct {
@@ -28,12 +66,12 @@ type contentBlock struct {
 // parseStream reads newline-delimited JSON from r, fires statusFn for each
 // tool call seen, and returns the final response text from the result event.
 // statusFn may be nil.
-func parseStream(r io.Reader, statusFn func(string)) (string, error) {
+func parseStream(r io.Reader, statusFn func(string), usageFns ...func(Usage)) (string, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 4<<20), 4<<20) // 4 MB — verbose hook payloads can be large
 
 	var (
-		result   string
+		result    string
 		lastLabel string
 	)
 	for scanner.Scan() {
@@ -60,6 +98,11 @@ func parseStream(r io.Reader, statusFn func(string)) (string, error) {
 				}
 			}
 		case "result":
+			for _, fn := range usageFns {
+				if fn != nil {
+					fn(ev.usage())
+				}
+			}
 			if ev.IsError {
 				return "", fmt.Errorf("claude returned error result")
 			}

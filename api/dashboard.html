@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AIde dashboard</title>
+<style>
+  :root { --bg:#f7f7f7; --card:#fff; --ink:#191919; --ink2:#666; --line:#e6e6e6; --series:#2a78d6;
+          --good:#0aac23; --warn:#fbb315; --bad:#dc3c3d; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0f0f0f; --card:#191919; --ink:#efefef; --ink2:#9c9c9c; --line:#2c2c2c; --series:#3987e5; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:24px; background:var(--bg); color:var(--ink); font:14px/1.45 system-ui, sans-serif; }
+  main { max-width:1100px; margin:0 auto; }
+  h1 { font-size:20px; margin:0; } h2 { font-size:14px; margin:0 0 12px; }
+  .sub { color:var(--ink2); font-size:12px; }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; margin:16px 0; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:16px; margin-bottom:12px; }
+  .tiles .card { margin:0; }
+  .num { font-size:28px; font-weight:600; }
+  .chart { display:flex; align-items:flex-end; gap:2px; height:160px; border-bottom:1px solid var(--line); }
+  .col { flex:1; height:100%; display:flex; align-items:flex-end; justify-content:center; }
+  .col:hover { background:color-mix(in srgb, var(--series) 10%, transparent); }
+  .bar { width:100%; max-width:36px; background:var(--series); border-radius:4px 4px 0 0; }
+  .axis { display:flex; gap:2px; color:var(--ink2); font-size:11px; }
+  .axis span { flex:1; text-align:center; overflow:hidden; white-space:nowrap; }
+  #tip { position:fixed; display:none; pointer-events:none; background:var(--card); border:1px solid var(--line);
+         border-radius:6px; padding:6px 10px; font-size:12px; box-shadow:0 2px 8px #0003; }
+  .scroll { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:7px 10px 7px 0; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { color:var(--ink2); font-weight:500; font-size:12px; }
+  td.r, th.r { text-align:right; font-variant-numeric:tabular-nums; }
+  .meter { width:90px; height:8px; } .meter div { height:100%; background:var(--series); border-radius:0 4px 4px 0; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; background:var(--ink2); }
+  .good .dot { background:var(--good); } .warn .dot { background:var(--warn); } .bad .dot { background:var(--bad); }
+</style>
+</head>
+<body>
+<main>
+  <h1>AIde dashboard</h1>
+  <div class="sub" id="meta">Loading…</div>
+  <div class="tiles" id="tiles"></div>
+  <div class="card">
+    <h2>Cost per day, last 14 days <span class="sub" id="peak"></span></h2>
+    <div class="chart" id="chart"></div><div class="axis" id="axis"></div>
+  </div>
+  <div class="card"><h2>Usage and cost by agent and worker</h2><div class="scroll"><table id="consumers"></table></div></div>
+  <div class="card"><h2>Tasks and running agents</h2><div class="scroll"><table id="tasks"></table></div></div>
+  <div class="card"><h2>Chat channels</h2><div id="channels"></div></div>
+  <div class="sub">Costs are Claude Code's estimates at API list prices. On a subscription plan you are not billed per call.
+    Only calls made through AIde are counted. Task schedules run on the server's clock.</div>
+</main>
+<div id="tip"></div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+// Everything is set with textContent, so names and errors can't inject HTML.
+function el(tag, text, cls) {
+  const n = document.createElement(tag);
+  if (text !== undefined) n.textContent = text;
+  if (cls) n.className = cls;
+  return n;
+}
+const money = v => v === 0 ? "$0" : v < 0.01 ? "<$0.01" : "$" + v.toFixed(2);
+const count = v => v >= 1e6 ? (v / 1e6).toFixed(1) + "M" : v >= 1e3 ? (v / 1e3).toFixed(1) + "k" : String(v);
+const when = s => s ? new Date(s).toLocaleString([], {month:"short", day:"numeric", hour:"numeric", minute:"2-digit"}) : "–";
+const day = s => new Date(s + "T12:00:00").toLocaleDateString([], {month:"short", day:"numeric"});
+
+function table(id, heads, rows) {
+  const t = $(id), head = el("tr");
+  t.replaceChildren(head);
+  heads.forEach(h => head.append(el("th", h.replace(/^>/, ""), h.startsWith(">") ? "r" : "")));
+  if (!rows.length) { const td = el("td", "Nothing yet", "sub"); td.colSpan = heads.length; const tr = el("tr"); tr.append(td); t.append(tr); }
+  rows.forEach(cells => {
+    const tr = el("tr");
+    cells.forEach((c, i) => {
+      const td = el("td", undefined, heads[i].startsWith(">") ? "r" : "");
+      td.append(c instanceof Node ? c : String(c));
+      tr.append(td);
+    });
+    t.append(tr);
+  });
+}
+function status(cls, text) { const s = el("span", undefined, cls); s.append(el("span", undefined, "dot"), text); return s; }
+
+function taskState(t) {
+  if (!t.enabled) return status("", "Disabled");
+  if (t.mode === "supervised") return t.running_since ? status("good", "Running") : status("bad", "Not running");
+  if (!t.last_run) return status("", "Waiting for first run");
+  if (t.last_run.status === "ok") return status("good", "Succeeded");
+  return status("bad", t.last_run.status === "timeout" ? "Timed out" : "Failed");
+}
+
+function render(d) {
+  $("meta").textContent = `Version ${d.version} · up since ${when(d.started_at)} · updated ${new Date(d.generated_at).toLocaleTimeString()} (refreshes every 10s) · times in ${zone} · `
+    + (d.recording_since ? `usage recorded since ${when(d.recording_since)}` : "no Claude calls recorded yet");
+
+  $("tiles").replaceChildren(...[["Today", d.cost.today], ["Last 7 days", d.cost.week], ["Last 30 days", d.cost.month], ["All time", d.cost.all]]
+    .map(([label, v]) => { const c = el("div", undefined, "card"); c.append(el("div", label, "sub"), el("div", money(v), "num")); return c; }));
+
+  const max = Math.max(...d.daily.map(x => x.cost), 0);
+  const tip = $("tip");
+  $("peak").textContent = max ? `· tallest bar ${money(max)}` : "· nothing recorded yet";
+  $("chart").replaceChildren(...d.daily.map(x => {
+    const col = el("div", undefined, "col"), bar = el("div", undefined, "bar");
+    bar.style.height = max && x.cost ? Math.max(x.cost / max * 100, 1.5) + "%" : "0";
+    col.append(bar);
+    col.onmousemove = e => {
+      tip.textContent = `${day(x.date)}: ${money(x.cost)}, ${x.calls} calls`;
+      tip.style.display = "block";
+      tip.style.left = Math.min(e.clientX + 12, innerWidth - 200) + "px";
+      tip.style.top = e.clientY - 36 + "px";
+    };
+    col.onmouseleave = () => tip.style.display = "none";
+    return col;
+  }));
+  $("axis").replaceChildren(...d.daily.map((x, i) => el("span", i % 2 ? day(x.date) : "")));
+
+  const top = Math.max(...d.consumers.map(c => c.cost.month), 0);
+  table("consumers", ["Name", "Kind", "Model", ">Calls", ">Errors", ">Tokens", ">Today", ">7 days", ">30 days", "Share of 30 days", "Last call"],
+    d.consumers.map(c => {
+      const meter = el("div", undefined, "meter"), fill = el("div");
+      fill.style.width = top ? c.cost.month / top * 100 + "%" : "0";
+      meter.append(fill);
+      const kind = c.kind + (c.sessions ? ` (${c.sessions} active)` : "") + (c.registered ? "" : " (removed)");
+      return [c.name, kind, c.model || "default", c.calls, c.errors, count(c.tokens), money(c.cost.today),
+              money(c.cost.week), money(c.cost.month), meter, when(c.last_at)];
+    }));
+
+  table("tasks", ["Task", "Type", "Schedule", "State", "Last run", ">Runs 7d", ">Failed 7d", "Next run / up since"],
+    d.tasks.map(t => {
+      const last = el("span", t.last_run ? `${when(t.last_run.at)} (${(t.last_run.duration_ms / 1000).toFixed(1)}s)` : "–");
+      if (t.last_run && t.last_run.error) last.title = t.last_run.error;
+      const next = t.mode === "supervised"
+        ? (t.running_since ? `up since ${when(t.running_since)}` + (t.restarts ? `, ${t.restarts} restarts` : "") : "–")
+        : when(t.next_run);
+      return [t.name || t.id, t.mode ? `${t.type}, ${t.mode}` : t.type, t.schedule || "always on", taskState(t), last, t.runs_7d, t.failures_7d, next];
+    }));
+
+  $("channels").textContent = d.channels.length ? d.channels.map(c => `${c.id} (${c.type})`).join(", ")
+    : "No channels configured in AIde. Agents with their own chat bot are listed above.";
+}
+
+async function load() {
+  try {
+    const r = await fetch("api/v1/dashboard?tz=" + encodeURIComponent(zone), {cache: "no-store"});
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    render(await r.json());
+  } catch (e) {
+    $("meta").textContent = "Could not load data from AIde: " + e.message;
+  }
+}
+load();
+setInterval(load, 10000);
+// Browsers slow timers in hidden tabs, so catch up as soon as the tab is back.
+document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
+</script>
+</body>
+</html>

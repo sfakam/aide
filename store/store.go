@@ -179,5 +179,9 @@ func (s *Store) migrate() error {
 			PRIMARY KEY (agent_id, session_id)
 		)
 	`)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(usageSchema)
 	return err
 }
