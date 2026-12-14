@@ -42,7 +42,7 @@ uname -s
 
 # Claude binary — must be installed and authenticated
 claude --version
-claude whoami 2>/dev/null || echo "NOT LOGGED IN"
+claude auth status >/dev/null 2>&1 && echo "logged in" || echo "NOT LOGGED IN"
 
 # Repo state
 ls ~/.aide/config.yaml 2>/dev/null && echo "config exists" || echo "no config yet"
@@ -51,9 +51,9 @@ ls /usr/local/bin/aide 2>/dev/null && echo "binary installed" || echo "binary no
 ls ~/.aide/agents.sock 2>/dev/null && echo "agent API socket is up" || echo "agent API socket not found (aide not running, or agents_socket_path is different)"
 ```
 
-If `claude whoami` fails, **stop and tell the user to authenticate first**:
+If it prints `NOT LOGGED IN`, **stop and tell the user to authenticate first**:
 ```bash
-claude login
+claude auth login
 ```
 aide spawns Claude Code as a subprocess — if the CLI is not authenticated, all workers will fail silently.
 
@@ -514,7 +514,7 @@ Both `config.yaml` and `tasks.yaml` are watched for changes every 10 seconds. No
 | Token expired (Webex) | Regenerate token at developer.webex.com; update `bot_token` in `~/.aide/config.yaml` then restart the service. |
 | Service not starting | Check `journalctl --user -xe` (Linux) or `/tmp/aide.err` (macOS). Usually a bad config.yaml or missing claude binary. |
 | `worker_id not found` | Wiring or task references a worker ID not defined in `workers:`. |
-| Workers return empty responses | Run `claude whoami` — if it fails, run `claude login` and restart aide. |
+| Workers return empty responses | Run `claude auth status` — if it shows `"loggedIn": false`, run `claude auth login` and restart aide. |
 | Webex token lost/expired | developer.webex.com → My Webex Apps → your bot → Regenerate Access Token. Update `bot_token` in config and restart. |
 | Agent call returns 401 | Bearer token doesn't match `agents[].token` for that `agent_id`, or the `agent_id` in the URL is wrong. |
 | Agent call returns 404 | Unknown `agent_id` — check it's in `config.yaml`'s `agents:` list and the config reload has had ~10s to pick it up. |
