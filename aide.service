@@ -4,7 +4,7 @@ After=network.target
 
 [Service]
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/usr/local/bin/aide --config %h/.aide/config.yaml --db %h/.aide/aide.db
+ExecStart=/usr/local/bin/aide --config %h/.aide/config.yaml --db %h/.aide/aide.db --api 127.0.0.1:8080
 Restart=on-failure
 RestartSec=5s
 
